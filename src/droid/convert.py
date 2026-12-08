@@ -28,6 +28,28 @@ from droid.variants import (
     variant_rule_content,
 )
 
+# A pipeline declares that a rule cannot be expressed for its telemetry by
+# starting a failure message (`rule_failure`, `detection_item_failure`) with
+# this marker: droid then warns instead of failing the run.
+RULE_NOT_COMPATIBLE_MARKER = "Rule not compatible"
+
+
+def is_rule_not_compatible(exc: Exception) -> bool:
+    """Whether a conversion failure is a known limitation of the telemetry
+
+    Only a `SigmaTransformationError` whose message starts with the marker
+    qualifies; every other failure keeps being an error.
+    """
+
+    return isinstance(exc, SigmaTransformationError) and str(exc).startswith(RULE_NOT_COMPATIBLE_MARKER)
+
+
+def _rule_not_compatible_message(rule_file, rule_content, exc) -> str:
+    variant = (rule_content or {}).get("_droid_variant")
+    variant_label = f" [{variant['name']}]" if variant else ""
+    return f"{RULE_NOT_COMPATIBLE_MARKER}: {rule_file}{variant_label} - {exc}"
+
+
 class Conversion:
     """Base class handling the conversion
 
@@ -403,9 +425,14 @@ def _render_mssp_conversions(rule_file, rule_content, target, platform, export_l
     error = False
 
     for variant in variants:
+        content = variant_rule_content(rule_content, variant)
         try:
-            converted = target.convert_rule(variant_rule_content(rule_content, variant), rule_file, platform)
+            converted = target.convert_rule(content, rule_file, platform)
         except Exception as e:
+            if is_rule_not_compatible(e):
+                logger.warning(f"  [DEFAULT{_variant_label(variant, variants)}] {_rule_not_compatible_message(rule_file, content, e)}",
+                               extra={"rule_file": rule_file, "error": e, "rule_content": content})
+                continue
             logger.error(f"  [DEFAULT{_variant_label(variant, variants)}] Conversion failed: {e}")
             error = True
             continue
@@ -436,11 +463,14 @@ def _render_mssp_conversions(rule_file, rule_content, target, platform, export_l
             continue
 
         for variant in customer_variants:
+            content = variant_rule_content(rule_content, variant)
             try:
-                converted = target.convert_rule(
-                    variant_rule_content(rule_content, variant), rule_file, platform, customer_filter_dir
-                )
+                converted = target.convert_rule(content, rule_file, platform, customer_filter_dir)
             except Exception as e:
+                if is_rule_not_compatible(e):
+                    logger.warning(f"  [{customer_name}{_variant_label(variant, variants)}] {_rule_not_compatible_message(rule_file, content, e)}",
+                                   extra={"rule_file": rule_file, "error": e, "rule_content": content})
+                    continue
                 logger.warning(f"  [{customer_name}{_variant_label(variant, variants)}] Conversion failed: {e}")
                 error = True
                 continue
@@ -612,6 +642,12 @@ def convert_sigma_variant(
         return error, search_warning
 
     except SigmaTransformationError as e:
+        if is_rule_not_compatible(e):
+            # A known limitation of this telemetry source, not a broken
+            # pipeline. `error` is left as it is: it carries the outcome of the
+            # rule's other variants, which this one must not clear.
+            logger.warning(_rule_not_compatible_message(rule_file, rule_content, e), extra={"rule_file": rule_file, "error": e, "rule_content": rule_content})
+            return error, search_warning
         if "not supported by backend" in str(e):
             logger.warning(f"Backend does not support this correlation type: {rule_file}", extra={"rule_file": rule_file, "error": e, "rule_content": rule_content})
             error = False

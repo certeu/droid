@@ -1,0 +1,14 @@
+name: EDR telemetry without command lines (unmarked failure)
+priority: 200
+
+# Same EDR as edr_rule_not_compatible.yml, but the failure does not carry the
+# "Rule not compatible" marker: droid must keep reporting it as an error.
+
+transformations:
+  - id: unsupported_field
+    type: detection_item_failure
+    message: "Field not available in EDR telemetry"
+    field_name_conditions:
+      - type: include_fields
+        fields: [Image, FolderPath]
+    field_name_cond_not: true

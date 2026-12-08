@@ -422,3 +422,199 @@ def test_convert_honours_the_platform_wide_variant_allowlist(tmp_path):
     assert result.exit_code == 0
     assert 'index="edr_events"' in result.stdout
     assert 'index="windows_sysmon"' not in result.stdout
+
+
+# A pipeline can declare that a rule cannot be expressed for a telemetry source
+# by starting a failure message with "Rule not compatible". droid then warns
+# instead of failing the run; any other transformation failure stays an error.
+#
+# These drive convert_sigma / _render_mssp_conversions directly with a recording
+# logger: the CLI's console handler wraps and drops lines under CliRunner, which
+# makes asserting on the log level and its structured fields unreliable.
+
+import tomllib
+from types import SimpleNamespace
+
+MARKED_PIPELINE = "tests/files/pipelines/edr_rule_not_compatible.yml"
+UNMARKED_PIPELINE = "tests/files/pipelines/edr_field_failure_unmarked.yml"
+VALID_RULE = "tests/files/sigma-rules/valid/convert_valid_rule.yml"
+MARKED_MESSAGE = "Rule not compatible: field not available in EDR telemetry"
+LOGGER_PARAM = {"json_enabled": False, "log_file": None}
+
+
+class RecordingLogger:
+    """Collect every (level, message, extra) the code under test logs"""
+
+    def __init__(self):
+        self.records = []
+
+    def _record(self, level):
+        def log(message, *args, extra=None, **kwargs):
+            self.records.append((level, message, extra or {}))
+        return log
+
+    def __getattr__(self, level):
+        return self._record(level)
+
+    def at(self, level):
+        return [(message, extra) for lvl, message, extra in self.records if lvl == level]
+
+
+def _variants_config(source, platform_name, replacements):
+    """Load a variants config with some of its pipelines swapped"""
+    with open(source, "rb") as f:
+        config = tomllib.load(f)
+    for group in config["platforms"][platform_name]["pipelines"].values():
+        group["pipelines"] = [replacements.get(p, p) for p in group["pipelines"]]
+    return config
+
+
+def _convert_splunk(replacements):
+    """Run a plain `droid rules convert` on the variants config"""
+    from droid.convert import Conversion, convert_sigma, load_rule
+
+    config = _variants_config("tests/files/test_config_variants.toml", "splunk", replacements)
+    target = Conversion(config["platforms"]["splunk"], config["base"], "splunk", LOGGER_PARAM)
+    parameters = SimpleNamespace(export=False, search=False, integrity=False, module=False)
+    logger = RecordingLogger()
+
+    error, _ = convert_sigma(
+        parameters, logger, load_rule(VALID_RULE), VALID_RULE, target, None,
+        False, False, [], LOGGER_PARAM,
+    )
+    return error, logger
+
+
+def _convert_xdr_mssp(thirdparty_pipeline):
+    """Run `droid rules convert --mssp` on the MSSP variants config"""
+    from droid.convert import Conversion, _render_mssp_conversions, load_rule
+
+    config = _variants_config(
+        "tests/files/test_config_variants_mssp.toml", "microsoft_xdr",
+        {"tests/files/pipelines/xdr_process_creation_thirdparty.yml": thirdparty_pipeline},
+    )
+    droid_config = config["platforms"]["microsoft_xdr"]
+    target = Conversion(droid_config, config["base"], "microsoft_xdr", LOGGER_PARAM)
+    logger = RecordingLogger()
+
+    error = _render_mssp_conversions(
+        VALID_RULE, load_rule(VALID_RULE), target, None, droid_config["export_list_mssp"], logger,
+    )
+    return error, logger
+
+
+@pytest.mark.parametrize("message, expected", [
+    (MARKED_MESSAGE, True),
+    ("Rule not compatible", True),
+    ("Field not available - Rule not compatible", False),
+    (" Rule not compatible: leading space is not the marker", False),
+    ("rule not compatible: wrong case", False),
+    ("Field not available in EDR telemetry", False),
+])
+def test_is_rule_not_compatible(message, expected):
+    from sigma.exceptions import SigmaTransformationError
+    from droid.convert import is_rule_not_compatible
+    assert is_rule_not_compatible(SigmaTransformationError(message)) is expected
+
+
+def test_convert_rule_not_compatible_variant_warns(capsys):
+    """The primary query is still emitted, the variant warns, the run passes"""
+    error, logger = _convert_splunk({
+        "tests/files/pipelines/splunk_process_creation_edr.yml": MARKED_PIPELINE,
+    })
+
+    assert error is False
+    assert logger.at("error") == []
+    assert 'index="windows_sysmon"' in capsys.readouterr().out
+
+    [(message, extra)] = logger.at("warning")
+    assert message == f"Rule not compatible: {VALID_RULE} [edr] - {MARKED_MESSAGE}"
+    assert extra["rule_file"] == VALID_RULE
+    assert str(extra["error"]) == MARKED_MESSAGE
+    assert extra["rule_content"]["_droid_variant"]["name"] == "edr"
+
+
+def test_convert_unmarked_transformation_failure_is_still_an_error():
+    error, logger = _convert_splunk({
+        "tests/files/pipelines/splunk_process_creation_edr.yml": UNMARKED_PIPELINE,
+    })
+
+    assert error is True
+    [(message, _)] = logger.at("error")
+    assert message.startswith("Sigma Transformation error")
+    assert logger.at("warning") == []
+
+
+def test_convert_rule_not_compatible_does_not_clear_an_earlier_error():
+    """Variants share the error flag: a soft failure must not hide a real one"""
+    error, logger = _convert_splunk({
+        "tests/files/pipelines/splunk_process_creation.yml": UNMARKED_PIPELINE,
+        "tests/files/pipelines/splunk_process_creation_edr.yml": MARKED_PIPELINE,
+    })
+
+    assert len(logger.at("error")) == 1
+    assert len(logger.at("warning")) == 1
+    assert error is True
+
+
+def test_convert_mssp_rule_not_compatible_variant_warns(capsys):
+    """DEFAULT and every customer warn for the incompatible variant, the run passes"""
+    error, logger = _convert_xdr_mssp(MARKED_PIPELINE)
+
+    assert error is False
+    assert logger.at("error") == []
+    warnings = logger.at("warning")
+    assert len(warnings) == 3
+    # pySigma appends the rule's location to its message once customer filters
+    # are loaded alongside it, so only the start of the message is fixed
+    for label in ("DEFAULT", "Zoidberg", "Slurm"):
+        expected = f"  [{label} / thirdparty] Rule not compatible: {VALID_RULE} [thirdparty] - {MARKED_MESSAGE}"
+        assert sum(message.startswith(expected) for message, _ in warnings) == 1
+    for _, extra in warnings:
+        assert extra["rule_file"] == VALID_RULE
+        assert str(extra["error"]).startswith(MARKED_MESSAGE)
+
+    # The native Defender query is still rendered, for DEFAULT and filtered for Zoidberg
+    out = capsys.readouterr().out
+    assert out.count("DeviceProcessEvents") == 2
+    assert 'not(DeviceName startswith "DC-")' in out
+
+
+def test_convert_mssp_unmarked_transformation_failure_is_still_an_error():
+    error, logger = _convert_xdr_mssp(UNMARKED_PIPELINE)
+
+    assert error is True
+    assert any("[DEFAULT / thirdparty] Conversion failed" in m for m in (m for m, _ in logger.at("error")))
+    for customer in ("Zoidberg", "Slurm"):
+        assert any(f"[{customer} / thirdparty] Conversion failed" in m for m, _ in logger.at("warning"))
+
+
+@pytest.mark.parametrize("mode", ["export", "integrity"])
+def test_rule_not_compatible_variant_is_skipped_in_export_and_integrity(monkeypatch, mode):
+    """CI runs export / integrity: the incompatible variant warns and is skipped,
+    the primary is still exported / checked, and the run does not fail"""
+    import droid.convert as convert_module
+    from droid.convert import Conversion, convert_sigma, load_rule
+
+    dispatched = []
+    monkeypatch.setattr(convert_module, "export_rule",
+                        lambda parameters, rule_content, *args: dispatched.append(rule_content) or False)
+    monkeypatch.setattr(convert_module, "integrity_rule",
+                        lambda parameters, rule_converted, rule_content, *args: dispatched.append(rule_content) or False)
+
+    config = _variants_config("tests/files/test_config_variants.toml", "splunk", {
+        "tests/files/pipelines/splunk_process_creation_edr.yml": MARKED_PIPELINE,
+    })
+    target = Conversion(config["platforms"]["splunk"], config["base"], "splunk", LOGGER_PARAM)
+    parameters = SimpleNamespace(export=mode == "export", search=False, integrity=mode == "integrity", module=False)
+    logger = RecordingLogger()
+
+    error, _ = convert_sigma(
+        parameters, logger, load_rule(VALID_RULE), VALID_RULE, target, None,
+        False, False, [], LOGGER_PARAM,
+    )
+
+    assert error is False
+    assert logger.at("error") == []
+    assert [m for m, _ in logger.at("warning")] == [f"Rule not compatible: {VALID_RULE} [edr] - {MARKED_MESSAGE}"]
+    assert [c["_droid_variant"]["name"] for c in dispatched] == ["sysmon"]

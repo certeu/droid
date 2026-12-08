@@ -1,0 +1,17 @@
+name: EDR telemetry without command lines (marked failure)
+priority: 200
+
+# Purpose of this pipeline:
+# Model an EDR whose telemetry is poorer than the primary source's. Rules relying
+# on a field it does not carry must not deploy a query that silently matches
+# nothing; the message starts with "Rule not compatible" so droid reports it as
+# a known limitation (warning) rather than a broken pipeline (error).
+
+transformations:
+  - id: unsupported_field
+    type: detection_item_failure
+    message: "Rule not compatible: field not available in EDR telemetry"
+    field_name_conditions:
+      - type: include_fields
+        fields: [Image, FolderPath]
+    field_name_cond_not: true
