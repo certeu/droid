@@ -10,6 +10,23 @@ One variant per log source is the *primary*. It deploys under the bare Sigma
 UUID and the bare rule title, exactly as droid behaved before variants existed,
 so introducing a variant never disturbs an already-deployed rule. Every other
 variant derives a stable identity from the Sigma id and its own name.
+
+A variant's telemetry is often poorer than the primary's, so its pipeline uses
+pySigma failure transformations (`rule_failure`, `detection_item_failure`) to
+refuse rules relying on fields it does not carry. Start the failure `message`
+with "Rule not compatible" to mark it as a known limitation of the telemetry:
+
+    - id: unsupported_field
+      type: detection_item_failure
+      message: "Rule not compatible: field not available in <EDR> telemetry"
+      field_name_conditions:
+        - type: include_fields
+          fields: [<every field the EDR carries>]
+      field_name_cond_not: true
+
+droid then logs a warning for that variant and does not fail the run; its other
+variants are converted and deployed as usual. Only failures carrying the marker
+are downgraded: any other transformation error stays an error.
 """
 
 import uuid
