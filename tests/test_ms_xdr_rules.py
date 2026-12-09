@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from droid.platforms.ms_xdr import MicrosoftXDRPlatform
+from droid.platforms.ms_xdr import MicrosoftXDRPlatform, graph_rule_id
 
 LOGGER_PARAM = {"debug_mode": False, "json_enabled": False}
 
@@ -581,7 +581,8 @@ def deployed_rule(payload, **changes):
     rule = copy.deepcopy(payload)
     rule.update(
         {
-            "id": "planet-express-rule",
+            # The id droid gives the rules it creates on v1.0
+            "id": graph_rule_id(build_rule_content()["id"]),
             "createdBy": "hermes@planet-express.local",
             "lastModifiedDateTime": "3026-11-08T10:00:00Z",
         }
@@ -833,7 +834,6 @@ def test_a_new_rule_is_created_with_the_sigma_id(platform, build_payload, graph)
 def test_the_rule_id_is_one_graph_accepts(rule_id, graph_id):
     """Graph wants letters, digits, dashes or underscores, a letter first,
     100 characters at most"""
-    from droid.platforms.ms_xdr import graph_rule_id
 
     assert graph_rule_id(rule_id) == graph_id
     assert re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,99}", graph_rule_id(rule_id))
@@ -849,6 +849,80 @@ def test_an_update_does_not_change_the_rule_id(platform, build_payload, graph):
 
     assert "id" not in graph["patch"][0]
     assert graph["patch"][0]["status"] == "enabled"
+
+
+SEVERAL_TACTICS = ["attack.persistence", "attack.privilege-escalation", "attack.t1053"]
+
+
+def tactic_names(payload):
+    return [tactic["tactic"] for tactic in alert_template(payload)["tactics"]]
+
+
+def test_a_rule_created_on_v1_is_updated_with_every_tactic(platform, build_payload, graph):
+    payload = build_payload(build_rule_content(tags=SEVERAL_TACTICS))
+    graph["existing"] = deployed_rule(payload, status="disabled")
+
+    push(platform, payload)
+
+    assert tactic_names(graph["patch"][0]) == ["Persistence", "PrivilegeEscalation"]
+
+
+def test_a_rule_created_on_beta_is_updated_with_a_single_tactic(platform, build_payload, graph):
+    """Graph refuses several tactics on a rule created on beta."""
+
+    payload = build_payload(build_rule_content(tags=SEVERAL_TACTICS))
+    deployed = deployed_rule(payload, id="1255", status="disabled")
+    alert_template(deployed)["tactics"] = []
+    graph["existing"] = deployed
+
+    push(platform, payload)
+
+    assert alert_template(graph["patch"][0])["tactics"] == [
+        {"tactic": "Persistence", "techniques": [{"technique": "T1053", "subTechniques": []}]}
+    ]
+
+
+def test_a_rule_created_on_beta_keeps_its_deployed_tactic(platform, build_payload, graph):
+    payload = build_payload(build_rule_content(tags=SEVERAL_TACTICS))
+    deployed = deployed_rule(payload, id="1255")
+    alert_template(deployed)["tactics"] = [alert_template(deployed)["tactics"][1]]
+    graph["existing"] = deployed
+
+    push(platform, payload)
+
+    # Its one tactic is among the rule's: nothing to update
+    assert graph["patch"] == []
+
+
+def test_a_tactic_without_techniques_is_kept_last(platform, build_payload, graph):
+    payload = build_payload(build_rule_content(tags=["attack.initial-access", "attack.execution", "attack.t1059"]))
+    graph["existing"] = deployed_rule(payload, id="1255", status="disabled")
+    alert_template(graph["existing"])["tactics"] = []
+
+    push(platform, payload)
+
+    assert tactic_names(graph["patch"][0]) == ["Execution"]
+
+
+def test_several_tactics_graph_refuses_are_reduced_to_one(platform, build_payload, monkeypatch):
+    payload = build_payload(build_rule_content(tags=SEVERAL_TACTICS))
+    monkeypatch.setattr("droid.platforms.ms_xdr.time.sleep", lambda seconds: None)
+    monkeypatch.setattr(platform, "get_rule", lambda rule_id, tenant_id=None: None)
+    sent = []
+    refusal = {
+        "error": {"code": "BadRequest", "message": "Multiple MITRE tactics are not supported. Specify a single tactic."}
+    }
+
+    def fake_post(url=None, payload=None, tenant_id=None):
+        sent.append(copy.deepcopy(payload))
+        return (refusal, 400) if len(sent) == 1 else ({}, 201)
+
+    monkeypatch.setattr(platform, "_post", fake_post)
+
+    push(platform, payload)
+
+    assert len(sent) == 2
+    assert tactic_names(sent[1]) == ["Persistence"]
 
 
 def test_rules_are_managed_on_graph_v1(platform):
