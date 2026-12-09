@@ -76,6 +76,9 @@ INVALID_TECHNIQUE_PATTERN = re.compile(
     r"Technique '(T[0-9]{4}(?:\.[0-9]{3})?)' is not a valid parent technique under tactic '([A-Za-z]+)'"
 )
 
+# What Graph answers when a rule created on beta is updated with several tactics
+MULTIPLE_TACTICS_MESSAGE = "Multiple MITRE tactics are not supported"
+
 # custom.actions action names, the automatedActions collection each one fills,
 # and the identifiers it accepts: every one the removed responseActions did
 ACCOUNT_SID_IDENTIFIERS = ["accountSid", "initiatingProcessAccountSid", "requestAccountSid", "onPremSid"]
@@ -793,6 +796,29 @@ class MicrosoftXDRPlatform(AbstractPlatform):
         return [{"tactic": tactic, "techniques": entries} for tactic, entries in tactics.items()]
 
     @staticmethod
+    def _with_single_tactic(payload, existing_rule=None):
+        """The payload with one tactic only, or None when it has one at most
+
+        Rules created on Graph beta keep the single tactic beta allowed: an
+        update with several is refused. The tactic kept is the one deployed
+        when the rule still has it, so that exports do not swap it, else the
+        first one carrying techniques, in the order the rule tags them.
+        """
+        tactics = payload["detectionAction"]["alertTemplate"].get("tactics") or []
+        if len(tactics) <= 1:
+            return None
+        existing_template = ((existing_rule or {}).get("detectionAction") or {}).get("alertTemplate") or {}
+        deployed = {tactic.get("tactic") for tactic in existing_template.get("tactics") or []}
+        kept = (
+            next((tactic for tactic in tactics if tactic["tactic"] in deployed), None)
+            or next((tactic for tactic in tactics if tactic["techniques"]), None)
+            or tactics[0]
+        )
+        payload = copy.deepcopy(payload)
+        payload["detectionAction"]["alertTemplate"]["tactics"] = [copy.deepcopy(kept)]
+        return payload
+
+    @staticmethod
     def _without_invalid_techniques(payload, error_message):
         """Drop from a payload the technique and tactic pairs Graph named as
         invalid, or return None when it named none"""
@@ -903,6 +929,18 @@ class MicrosoftXDRPlatform(AbstractPlatform):
                     extra={"rule_file": rule_file, "rule_content": rule_content, "tenant_id": tenant_id},
                 )
                 payload = {key: value for key, value in payload.items() if key != "status"}
+            if existing_rule.get("id") != graph_rule_id(rule_content["id"]):
+                # Created on beta, which allowed one tactic: Graph refuses to
+                # give it more, so it is compared and updated with one
+                single_tactic = self._with_single_tactic(payload, existing_rule)
+                if single_tactic is not None:
+                    self.logger.warning(
+                        f"Rule {rule_file} was created on Graph beta, which keeps a single tactic: deploying it with "
+                        f"{single_tactic['detectionAction']['alertTemplate']['tactics'][0]['tactic']} only",
+                        extra={"rule_file": rule_file, "rule_content": rule_content, "tenant_id": tenant_id},
+                    )
+                    payload = single_tactic
+                    alert_rule = {**single_tactic, "status": alert_rule["status"]}
             if not self.check_rule_changes(existing_rule, alert_rule):
                 return True
             api_url = f"/security/rules/detectionRules/{existing_rule['id']}"
@@ -917,6 +955,19 @@ class MicrosoftXDRPlatform(AbstractPlatform):
             send = self._post
 
         response, status_code = send(url=api_url, payload=payload, tenant_id=tenant_id)
+
+        if status_code == 400 and MULTIPLE_TACTICS_MESSAGE in (get_error_message(response) or ""):
+            # Should a rule refuse several tactics without being told apart by
+            # its id, deploy it with one rather than not at all
+            retry_payload = self._with_single_tactic(payload, existing_rule)
+            if retry_payload is not None:
+                self.logger.warning(
+                    f"Microsoft XDR refused several tactics for {rule_file}, deploying it with "
+                    f"{retry_payload['detectionAction']['alertTemplate']['tactics'][0]['tactic']} only",
+                    extra={"rule_file": rule_file, "rule_content": rule_content, "tenant_id": tenant_id},
+                )
+                payload = retry_payload
+                response, status_code = send(url=api_url, payload=payload, tenant_id=tenant_id)
 
         if status_code == 400:
             # Microsoft validates techniques against an ATT&CK older than the
