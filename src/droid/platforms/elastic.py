@@ -126,6 +126,15 @@ ACTION_TYPES = {
             )
         },
     },
+    "jira": {
+        "action_type_id": ".jira",
+        "per_alert": False,
+        "params": ("summary", "description", "issue_type", "priority", "labels", "comments"),
+        "defaults": lambda per_alert: {
+            "summary": "[{{context.rule.severity}}] {{context.rule.name}}",
+            "description": ALERT_MESSAGE if per_alert else SUMMARY_MESSAGE,
+        },
+    },
 }
 SERVER_LOG_LEVELS = ("trace", "debug", "info", "warn", "error", "fatal")
 # What a rule may override of an action, once the action lists it
@@ -790,6 +799,48 @@ class ElasticPlatform(AbstractPlatform):
         return set(overridable), domains
 
     @staticmethod
+    def build_jira_params(name, params):
+        """Build the parameters of a native Jira action creating an issue"""
+        where = f"ElasticPlatform: action '{name}'"
+        if not isinstance(params["summary"], str) or not params["summary"].strip():
+            raise ValueError(f"{where} needs a non-empty string 'summary'")
+        if not isinstance(params["description"], str):
+            raise ValueError(f"{where} needs a string 'description'")
+        for key in ("issue_type", "priority"):
+            value = params.get(key)
+            if value is not None and (not isinstance(value, str) or not value.strip()):
+                raise ValueError(f"{where} needs a non-empty string '{key}'")
+        labels = params.get("labels", [])
+        if not isinstance(labels, list) or any(
+            not isinstance(label, str) or not label or re.search(r"\s", label)
+            for label in labels
+        ):
+            raise ValueError(f"{where} needs 'labels' as a list of non-empty strings without whitespace")
+        comments = params.get("comments", [])
+        if not isinstance(comments, list) or any(
+            not isinstance(comment, dict) or set(comment) != {"comment", "commentId"}
+            or any(not isinstance(value, str) or not value.strip() for value in comment.values())
+            for comment in comments
+        ):
+            raise ValueError(f"{where} needs 'comments' as a list of mappings with string comment and commentId")
+        return {
+            "subAction": "pushToService",
+            "subActionParams": {
+                "incident": {
+                    "summary": params["summary"],
+                    "description": params["description"],
+                    "issueType": params.get("issue_type"),
+                    "priority": params.get("priority"),
+                    "labels": labels,
+                    "externalId": None,
+                    "parent": None,
+                    "otherFields": None,
+                },
+                "comments": comments,
+            },
+        }
+
+    @staticmethod
     def build_action(name, action):
         """Build the Kibana rule action of an `actions` entry of the config"""
 
@@ -830,6 +881,12 @@ class ElasticPlatform(AbstractPlatform):
                 f"expected {', '.join(SERVER_LOG_LEVELS)}"
             )
 
+        if action_type["action_type_id"] == ".jira":
+            if not isinstance(connector_id, str) or not connector_id.strip():
+                raise ValueError(f"ElasticPlatform: action '{name}' needs a non-empty string connector_id")
+            if not isinstance(per_alert, bool):
+                raise ValueError(f"ElasticPlatform: action '{name}' needs a boolean 'per_alert'")
+            params = ElasticPlatform.build_jira_params(name, params)
         return {
             "group": "default",
             "id": connector_id,

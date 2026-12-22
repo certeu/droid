@@ -1307,6 +1307,153 @@ def test_invalid_override_policy_is_rejected(action, error):
         build_platform(actions={"broken": action})
 
 
+JIRA_ACTION = {"type": "jira", "connector_id": "planet-express-jira"}
+
+
+def test_jira_action_exports_native_connector_params():
+    config = {
+        **JIRA_ACTION,
+        "summary": "Delivery alert: {{context.rule.name}}",
+        "description": "{{context.results_link}}",
+        "issue_type": "10001",
+        "priority": "High",
+        "labels": ["soc", "droid"],
+        "comments": [{"commentId": "1", "comment": "Review the alert"}],
+        "throttle": "1h",
+    }
+    action = export(build_platform(actions={"jira": config}))["actions"][0]
+
+    assert action == {
+        "group": "default",
+        "id": "planet-express-jira",
+        "action_type_id": ".jira",
+        "params": {
+            "subAction": "pushToService",
+            "subActionParams": {
+                "incident": {
+                    "summary": "Delivery alert: {{context.rule.name}}",
+                    "description": "{{context.results_link}}",
+                    "issueType": "10001",
+                    "priority": "High",
+                    "labels": ["soc", "droid"],
+                    "externalId": None,
+                    "parent": None,
+                    "otherFields": None,
+                },
+                "comments": [{"commentId": "1", "comment": "Review the alert"}],
+            },
+        },
+        "frequency": {"summary": True, "notifyWhen": "onThrottleInterval", "throttle": "1h"},
+    }
+
+
+@pytest.mark.parametrize("per_alert", [True, False])
+def test_jira_action_default_templates_follow_frequency(per_alert):
+    config = {**JIRA_ACTION, "per_alert": per_alert}
+    action = export(build_platform(actions={"jira": config}))["actions"][0]
+    params = action["params"]["subActionParams"]
+    incident = params["incident"]
+
+    assert incident["summary"] == "[{{context.rule.severity}}] {{context.rule.name}}"
+    assert incident["description"] == (elastic_module.ALERT_MESSAGE if per_alert else elastic_module.SUMMARY_MESSAGE)
+    assert incident["issueType"] is None
+    assert incident["priority"] is None
+    assert incident["labels"] == []
+    assert params["comments"] == []
+    assert action["frequency"] == {"summary": not per_alert, "notifyWhen": "onActiveAlert", "throttle": None}
+
+
+def test_jira_action_is_global_and_a_summary_by_default():
+    action = export(build_platform(actions={"jira": JIRA_ACTION}))["actions"][0]
+    assert action["frequency"]["summary"] is True
+    assert action["id"] == "planet-express-jira"
+
+
+@pytest.mark.parametrize("connector_id", [None, "", " ", 42])
+def test_jira_action_needs_a_connector_id(connector_id):
+    config = {**JIRA_ACTION, "connector_id": connector_id}
+    with pytest.raises(ValueError, match="connector_id"):
+        build_platform(actions={"jira": config})
+
+
+@pytest.mark.parametrize(
+    "override, error",
+    [
+        ({"summary": " "}, "summary"),
+        ({"summary": 1}, "summary"),
+        ({"description": []}, "description"),
+        ({"issue_type": 10001}, "issue_type"),
+        ({"issue_type": ""}, "issue_type"),
+        ({"priority": 2}, "priority"),
+        ({"priority": " "}, "priority"),
+        ({"labels": "soc"}, "labels"),
+        ({"labels": [1]}, "labels"),
+        ({"labels": [""]}, "labels"),
+        ({"labels": ["two words"]}, "labels"),
+        ({"labels": ["two\twords"]}, "labels"),
+        ({"comments": "note"}, "comments"),
+        ({"comments": [{"comment": "note"}]}, "comments"),
+        ({"comments": [{"commentId": 1, "comment": "note"}]}, "comments"),
+        ({"comments": [{"commentId": "1", "comment": ""}]}, "comments"),
+        ({"comments": [{"commentId": "1", "comment": "note", "extra": True}]}, "comments"),
+        ({"per_alert": "false"}, "per_alert"),
+        ({"throttle": "hourly"}, "throttle"),
+        ({"per_alert": True, "throttle": "1h"}, "summary"),
+        ({"externalId": "PIZZA-1"}, "unknown parameters"),
+        ({"subAction": "getIncident"}, "unknown parameters"),
+        ({"otherFields": {}}, "unknown parameters"),
+    ],
+)
+def test_jira_action_rejects_invalid_parameters(override, error):
+    with pytest.raises(ValueError, match=error):
+        build_platform(actions={"jira": {**JIRA_ACTION, **override}})
+
+
+def test_jira_action_opt_in_does_not_change_other_actions():
+    actions = {**ACTIONS, "jira": {**JIRA_ACTION, "global": False}}
+    assert export(build_platform(actions=actions))["actions"] == export(build_platform(actions=ACTIONS))["actions"]
+    rule = {**RULE_CONTENT, "custom": {"elastic_actions": ["jira"]}}
+    assert list(actions_of(export(build_platform(actions=actions), rule))) == ["planet-express-jira"]
+    rule = {**RULE_CONTENT, "custom": {"elastic_actions": []}}
+    assert export(build_platform(actions=actions), rule)["actions"] == []
+
+
+@pytest.mark.parametrize("key, value", [
+    ("summary", "Changed"), ("connector_id", "other-jira"), ("global", False),
+    ("type", "webhook"), ("subActionParams", {}), ("issue_type", "10002"),
+])
+def test_jira_action_refuses_unapproved_rule_overrides(key, value):
+    rule = {**RULE_CONTENT, "custom": {"elastic_actions": {"jira": {key: value}}}}
+    with pytest.raises(ValueError, match=key):
+        export(build_platform(actions={"jira": JIRA_ACTION}), rule)
+
+
+def test_jira_action_revalidates_approved_rule_overrides():
+    actions = {"jira": {**JIRA_ACTION, "overridable": ["summary", "labels"]}}
+    rule = {**RULE_CONTENT, "custom": {"elastic_actions": {"jira": {"summary": "Changed"}}}}
+    incident = export(build_platform(actions=actions), rule)["actions"][0]["params"]["subActionParams"]["incident"]
+    assert incident["summary"] == "Changed"
+    assert incident["description"] == elastic_module.SUMMARY_MESSAGE
+    rule["custom"]["elastic_actions"]["jira"]["labels"] = ["two words"]
+    with pytest.raises(ValueError, match="labels"):
+        export(build_platform(actions=actions), rule)
+
+
+def test_jira_action_cannot_allow_arbitrary_payload_overrides():
+    with pytest.raises(ValueError, match="subActionParams"):
+        build_platform(actions={"jira": {**JIRA_ACTION, "overridable": ["subActionParams"]}})
+
+
+def test_jira_action_integrity_compares_nested_parameters():
+    platform = build_platform(actions={"jira": JIRA_ACTION})
+    expected = export(platform)
+    existing = {**expected, "actions": [{**expected["actions"][0], "uuid": "kibana-action-uuid"}]}
+    assert platform.rule_differences(existing, expected) == []
+    changed = export(build_platform(actions={"jira": {**JIRA_ACTION, "summary": "Changed"}}))
+    assert platform.rule_differences(existing, changed) == ["actions"]
+
+
+
 # ---------------------------------------------------------------------------
 # Search window
 # ---------------------------------------------------------------------------
